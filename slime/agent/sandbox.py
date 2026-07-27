@@ -374,6 +374,15 @@ class E2BSandbox:
 
 async def ensure_agent_user(sb: Sandbox, workdir: str) -> None:
     """Create the unprivileged 'agent' user that owns workdir + can git diff."""
+    # WORKSPACE_WRITABLE_FIX: /workspace is where the example layer drops patch /
+    # pre-command / eval assets; images whose workdir is elsewhere (e.g. /app) may
+    # not have it, or have it root-owned -> writes as `agent` fail.
+    await sb.exec(
+        "mkdir -p /workspace && chmod 777 /workspace",
+        user="root",
+        check=False,
+        timeout=60,
+    )
     await sb.exec(
         f"id agent >/dev/null 2>&1 || useradd -m -s /bin/bash agent && "
         f"chown -R agent:agent /home/agent {workdir} && "
@@ -382,3 +391,152 @@ async def ensure_agent_user(sb: Sandbox, workdir: str) -> None:
         check=True,
         timeout=60,
     )
+
+
+# ---------------------------------------------------------------------------
+# DockerSSHSandbox: containers on a remote docker host reached over SSH.
+# Selected via SLIME_AGENT_SANDBOX_BACKEND=docker_ssh (see create_sandbox).
+# Host requirements: ssh key auth as root, docker installed. Designed for the
+# "ECS docker as sandbox pool" topology where GPUs live on DLC pods without
+# CAP_SYS_ADMIN and the sandbox fleet runs on a VPC-adjacent ECS.
+# ---------------------------------------------------------------------------
+import shlex as _shlex
+
+
+class DockerSSHSandbox:
+    """Async sandbox backed by `docker run` on a remote host over SSH.
+
+    Implements the same minimal contract as E2BSandbox (exec / write_file /
+    read_file / async context). One ssh ControlMaster connection per host is
+    shared by all RPCs to keep per-exec latency low.
+    """
+
+    host_env = ("SLIME_AGENT_DOCKER_SSH_HOST",)
+    key_env = ("SLIME_AGENT_DOCKER_SSH_KEY",)
+    extra_run_args_env = ("SLIME_AGENT_DOCKER_RUN_ARGS",)
+
+    def __init__(self, image: str, *, timeout: int | None = None, **_ignored) -> None:
+        self.image = image
+        self.host = _getenv(*self.host_env)
+        if not self.host:
+            raise RuntimeError("SLIME_AGENT_DOCKER_SSH_HOST is not set")
+        # MULTIHOST_ROUNDROBIN: the env var may carry a comma-separated pool;
+        # each sandbox picks the next host so boots spread across the fleet.
+        _pool = [h.strip() for h in str(self.host).split(",") if h.strip()]
+        if len(_pool) > 1:
+            _n = getattr(type(self), "_rr_counter", 0)
+            type(self)._rr_counter = _n + 1
+            self.host = _pool[_n % len(_pool)]
+        else:
+            self.host = _pool[0]
+        self.key = _getenv(*self.key_env, default="/hostroot/.ssh/id_ed25519")
+        self.extra_run_args = _getenv(*self.extra_run_args_env)
+        self.timeout = timeout or 3600
+        self.sandbox_id = ""
+        self._cid = ""
+
+    def _ssh_base(self) -> list[str]:
+        return [
+            "ssh", "-i", self.key,
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "BatchMode=yes",
+            "-o", "ControlMaster=auto",
+            "-o", "ControlPath=/tmp/.cm-sbx-%r@%h",
+            "-o", "ControlPersist=600",
+            "-o", "ServerAliveInterval=15",
+            f"root@{self.host}",
+        ]
+
+    async def _run(self, remote_cmd: str, *, input_bytes: bytes | None = None, timeout: int = 120):
+        proc = await asyncio.create_subprocess_exec(
+            *self._ssh_base(), remote_cmd,
+            stdin=asyncio.subprocess.PIPE if input_bytes is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            out, err = await asyncio.wait_for(proc.communicate(input=input_bytes), timeout=timeout)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except ProcessLookupError:
+                pass
+            return 124, "", f"ssh rpc timeout after {timeout}s"
+        return proc.returncode, out.decode(errors="replace"), err.decode(errors="replace")
+
+    async def __aenter__(self) -> "DockerSSHSandbox":
+        run_cmd = (
+            f"docker run -d --entrypoint /bin/sh {self.extra_run_args} "
+            f"--label slime-sandbox=1 {_shlex.quote(self.image)} -c 'sleep infinity'"
+        )
+        rc, out, err = await self._run(run_cmd, timeout=600)
+        if rc != 0:
+            raise RuntimeError(f"docker run failed (exit={rc}): {err[:400]}")
+        self._cid = out.strip().splitlines()[-1].strip()
+        self.sandbox_id = self._cid[:12]
+        return self
+
+    async def __aexit__(self, exc_type, exc, tb) -> None:
+        if self._cid:
+            rc, _, err = await self._run(f"docker rm -f {self._cid}", timeout=120)
+            if rc != 0:
+                logger.warning("[agent.sandbox] docker rm %s failed: %s", self.sandbox_id, err[:200])
+
+    def _env_flags(self, user: str, env: dict | None) -> str:
+        merged = dict(env or {})
+        if user != "root":
+            merged.setdefault("HOME", f"/home/{user}")
+        else:
+            merged.setdefault("HOME", "/root")
+        return " ".join(f"-e {_shlex.quote(f'{k}={v}')}" for k, v in merged.items())
+
+    async def exec(
+        self,
+        cmd: str,
+        *,
+        user: str = "root",
+        env: dict | None = None,
+        timeout: int = 120,
+        check: bool = False,
+        idempotent: bool = True,
+    ):
+        remote = (
+            f"docker exec -u {_shlex.quote(user)} {self._env_flags(user, env)} "
+            f"{self._cid} bash -c {_shlex.quote(cmd)}"
+        )
+        rc, out, err = await self._run(remote, timeout=timeout + 15)
+        if check and rc != 0:
+            raise RuntimeError(f"docker exec failed (exit={rc}): {cmd[:120]}\n{(err or out)[:400]}")
+        return rc, out, err
+
+    async def write_file(self, sandbox_path: str, content, *, user: str = "root") -> None:
+        if isinstance(content, Path):
+            data = content.read_bytes()
+        elif isinstance(content, str):
+            data = content.encode()
+        else:
+            data = content
+        d = os.path.dirname(sandbox_path) or "/"
+        inner = f"mkdir -p {_shlex.quote(d)} && cat > {_shlex.quote(sandbox_path)}"
+        remote = (
+            f"docker exec -i -u {_shlex.quote(user)} {self._env_flags(user, None)} "
+            f"{self._cid} bash -c {_shlex.quote(inner)}"
+        )
+        rc, _, err = await self._run(remote, input_bytes=data, timeout=900)
+        if rc != 0:
+            raise RuntimeError(f"write_file({sandbox_path}) failed (exit={rc}): {err[:300]}")
+
+    async def read_file(self, sandbox_path: str, *, user: str = "root") -> str:
+        rc, out, _ = await self._run(
+            f"docker exec -u {_shlex.quote(user)} {self._cid} cat {_shlex.quote(sandbox_path)}",
+            timeout=300,
+        )
+        return out if rc == 0 else ""
+
+
+def create_sandbox(image: str, **kwargs):
+    """Backend factory: SLIME_AGENT_SANDBOX_BACKEND = e2b (default) | docker_ssh."""
+    backend = _getenv("SLIME_AGENT_SANDBOX_BACKEND", default="e2b").lower()
+    if backend == "docker_ssh":
+        return DockerSSHSandbox(image, **kwargs)
+    return E2BSandbox(image, **kwargs)

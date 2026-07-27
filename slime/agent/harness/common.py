@@ -119,6 +119,22 @@ async def run_agent(sb: Sandbox, *, workdir: str, start_cmd: str, env: dict[str,
         tag="run",
         want_output=False,
     )
+    if exit_code != 0:  # HARNESS_DEBUG_DUMP v2 -> persist full trajectory to host
+        try:
+            import logging as _lg, os as _os, time as _t
+            _d = "/hostroot/cc_debug"
+            _os.makedirs(_d, exist_ok=True)
+            _, _full, _ = await sb.exec(
+                f"cat {meta_dir}/trajectory.jsonl 2>/dev/null | tail -c 200000",
+                user="agent", timeout=60, check=False,
+            )
+            _fn = f"{_d}/traj_{int(_t.time())}_{_os.getpid()}.jsonl"
+            with open(_fn, "w") as _f:
+                _f.write(_full or "")
+            _lg.getLogger(__name__).warning("[harness.debug] exit=%s dumped=%s bytes=%d", exit_code, _fn, len(_full or ""))
+        except Exception as _e:
+            import logging as _lg2
+            _lg2.getLogger(__name__).warning("[harness.debug] dump failed: %r", _e)
     return exit_code
 
 
